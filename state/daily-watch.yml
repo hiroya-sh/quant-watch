@@ -1,0 +1,56 @@
+# 日次リリース監視 (GitHub Actions: .github/workflows/daily-release-notify.yml)
+# 週次 routine (state/repos.yml) とは独立。ここに書いた repo だけを毎朝チェックし、
+# 新しいリリースがあれば Teams (Workflows webhook) に投稿する。
+# repo を増やすときは repos に1行足して commit/push するだけでよい。
+
+repos:
+  - vllm-project/vllm
+
+# 初回(既読キャッシュが無いとき)に通知対象とする遡り時間
+lookback_hours: 36
+
+# pre-release (rc など) も通知するか
+include_prereleases: true
+
+# リリースノート本文から抜き出す行の語彙 (大文字小文字は無視)
+# highlight にマッチした行は ★ 付きで先頭に並べる (priorities.yml の focus と揃える)
+highlight:
+  - TurboQuant
+  - PolarQuant
+  - QJL
+  - NVFP4
+  - Gemma
+  - MoE.{0,20}quant
+  - KV.?cache.{0,30}(quant|fp8|int8|fp4)
+
+keywords:
+  - quantiz
+  - quant
+  - low-bit
+  - INT4
+  - INT8
+  - FP8
+  - FP6
+  - FP4
+  - MXFP
+  - NF4
+  - W4A16
+  - W8A8
+  - AWQ
+  - GPTQ
+  - Marlin
+  - compressed-tensors
+  - llm-compressor
+  - bitsandbytes
+  - GGUF
+  - kv cache
+  - kv-cache
+  - kv_cache_dtype
+  - Hadamard
+  - rotation
+
+exclude:
+  - quantum
+
+# 1リリースあたりの最大表示行数
+max_lines: 20
