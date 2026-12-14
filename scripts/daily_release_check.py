@@ -10,7 +10,8 @@ Adaptive Card として POST する。
   GITHUB_TOKEN       API レート制限緩和用 (Actions では自動で渡す)
   SEEN_FILE          既読 ID の保存先 (default: .daily-cache/seen.json)
   TEAMS_MENTIONS     メンション先 "upn|表示名,upn|表示名" (公開 repo に書かないよう secret で渡す)
-  NOTIFY_ASSIGNEE    GitHub ユーザー名。設定時は新リリースごとに Issue を作ってアサイン(GitHub Mobile のプッシュ通知用)
+  NOTIFY_ASSIGNEE    GitHub ユーザー名。設定時は新リリースごとに Issue を作ってアサイン(GitHub Mobile のプッシュ通知用)。
+                     同じ監視 repo の古い通知 Issue は close し、最新1件だけ open で残す
   GITHUB_REPOSITORY  Issue を作る repo (Actions では自動で入る)
   TEST_MODE          "1" なら既読に関係なく各 repo の最新リリースを1件送る。既読は更新しない
   RELEASES_FIXTURE   テスト用: API の代わりに読む JSON ファイル ({"owner/repo": [release, ...]})
@@ -33,18 +34,22 @@ SEEN_FILE = pathlib.Path(os.environ.get("SEEN_FILE", ROOT / ".daily-cache" / "se
 JST = dt.timezone(dt.timedelta(hours=9))
 
 
-def http_json(url: str, data: dict | None = None, token: str | None = None):
-    headers = {"User-Agent": "quant-watch-daily", "Accept": "application/vnd.github+json"}
+def http_json(url: str, data: dict | None = None, token: str | None = None, method: str | None = None):
+    headers = {"User-Agent": "quant-watch-daily"}
+    if token:  # GitHub API 宛て
+        headers["Accept"] = "application/vnd.github+json"
+        headers["Authorization"] = f"Bearer {token}"
     body = None
     if data is not None:
-        headers = {"Content-Type": "application/json", "User-Agent": "quant-watch-daily"}
+        headers["Content-Type"] = "application/json"
         body = json.dumps(data).encode()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST" if body else "GET")
+    req = urllib.request.Request(url, data=body, headers=headers, method=method or ("POST" if body else "GET"))
     with urllib.request.urlopen(req, timeout=30) as resp:
         raw = resp.read()
-        return resp.status, (json.loads(raw) if raw and data is None else None)
+        try:
+            return resp.status, (json.loads(raw) if raw else None)
+        except ValueError:  # Teams webhook は空/非 JSON を返す
+            return resp.status, None
 
 
 def fetch_releases(repo: str) -> list[dict]:
@@ -238,19 +243,42 @@ def build_issue(repo: str, rel: dict, cfg: dict) -> tuple[str, str]:
     body = (
         f"公開: {published:%Y-%m-%d %H:%M} JST / [リリースノート]({rel['html_url']})\n\n"
         f"**{head}**\n\n{lines}\n\n"
-        "<sub>daily-release-notify が自動作成。読んだら close してください。</sub>"
+        "<sub>daily-release-notify が自動作成。次のリリースが出ると自動で close されます。</sub>"
     )
     return title, body
 
 
-def create_issue(title: str, body: str, assignee: str) -> int:
+def create_issue(title: str, body: str, assignee: str) -> tuple[int, int]:
     repo = os.environ["GITHUB_REPOSITORY"]
-    status, _ = http_json(
+    status, res = http_json(
         f"https://api.github.com/repos/{repo}/issues",
         data={"title": title, "body": body, "assignees": [assignee]},
         token=os.environ.get("GITHUB_TOKEN"),
     )
-    return status
+    return status, (res or {}).get("number", 0)
+
+
+def close_older_issues(watched_repo: str, keep_number: int) -> list[int]:
+    """このジョブが作った同じ監視 repo の open Issue のうち、最新(keep_number)以外を close する"""
+    repo = os.environ["GITHUB_REPOSITORY"]
+    token = os.environ.get("GITHUB_TOKEN")
+    prefix = f"[release] {watched_repo} "
+    _, issues = http_json(
+        f"https://api.github.com/repos/{repo}/issues?state=open&per_page=100&creator=github-actions%5Bbot%5D",
+        token=token,
+    )
+    closed = []
+    for it in issues or []:
+        if "pull_request" in it or it["number"] == keep_number or not it["title"].startswith(prefix):
+            continue
+        http_json(
+            f"https://api.github.com/repos/{repo}/issues/{it['number']}",
+            data={"state": "closed", "state_reason": "completed"},
+            token=token,
+            method="PATCH",
+        )
+        closed.append(it["number"])
+    return closed
 
 
 def main() -> int:
@@ -300,8 +328,12 @@ def main() -> int:
             if assignee:
                 try:
                     title, ibody = build_issue(repo, rel, cfg)
-                    status = create_issue(title, ibody, assignee)
-                    print(f"[info] issue created for {repo} {rel['tag_name']} (assignee {assignee}) -> HTTP {status}")
+                    status, number = create_issue(title, ibody, assignee)
+                    print(f"[info] issue #{number} created for {repo} {rel['tag_name']} (assignee {assignee}) -> HTTP {status}")
+                    if number:
+                        closed = close_older_issues(repo, number)
+                        if closed:
+                            print(f"[info] closed older issues for {repo}: {closed}")
                 except Exception as e:  # noqa: BLE001
                     # Teams 側の重複投稿を避けるため、Issue 失敗では既読を止めない
                     print(f"[error] {repo} {rel['tag_name']}: Issue 作成失敗: {e}", file=sys.stderr)

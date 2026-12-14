@@ -185,3 +185,25 @@ Coworkで作業する場合は、ファイル編集後にこのコマンドを�
 - routine-prompt.md は **claudeへの指示書**なので、変更は慎重に。曖昧な日本語より具体的な命令形が望ましい
 - scripts/run.sh の改行継続(`\`)は壊れやすいので、複雑な引数は1行で書くか、適切にエスケープ
 - `state/seen.json` だけは触らない(routineが管理、人が手で書き換えると重複排除ロジックが壊れる)
+
+## 11. 日次リリース通知 (daily-release-notify, 2026-12-14 追加)
+
+週次 routine とは独立に、**GitHub Actions で毎朝 09:07 JST** に `state/daily-watch.yml` の repo(現状 vLLM のみ)の新リリースをチェックする。Mac のスリープ状態に依存しない。
+
+```
+GitHub Actions (.github/workflows/daily-release-notify.yml)
+  → scripts/daily_release_check.py
+    1. 新リリースごとに quant-watch に Issue「[release] {repo} {tag}」を作り owner をアサイン
+       → GitHub Mobile の「アサイン」プッシュ通知が携帯に届く(Watch→Releases はプッシュ対象外なので不可)
+       → 同じ監視 repo の古い通知 Issue は自動 close(最新1件だけ open)
+    2. Power Automate webhook(secret TEAMS_WEBHOOK_URL)へ Adaptive Card を POST
+       → フロー「Webhook アラートをチャットに送信する」が個人用チャネルに **ユーザー名義で** 投稿
+```
+
+- 抽出: リリースノートを `;` 区切りの節単位で判定。`keywords` に当たる節を採用、`highlight`(priorities.yml の focus 相当)は ★ 付きで先頭。語彙・表示件数・除外節は `state/daily-watch.yml` で調整。
+- 既読管理: Actions cache(`.daily-cache/seen.json`)。repo には書かない(週次 routine と衝突させないため)。
+- 手動テスト: `gh workflow run daily-release-notify.yml -f test=true`(既読に関係なく最新1件を送る)。
+- 監視 repo 追加: `state/daily-watch.yml` の `repos:` に1行足して push。
+- 社内 M365 の制約: Flow ボットはテナント管理者が無効化(`BotDisabledByAdmin`)→ ユーザー名義投稿のため Teams 通知は鳴らない。自分宛メンションも通知されず断念。Teams の旧 Incoming Webhook は 2026-05 に廃止済み。IT が Workflows を許可したらフローの投稿者を「フロー ボット / フロー ボットとチャット」に戻せば Teams 単体で通知が完結する。
+- `.github/workflows/` は Cowork から書き込めない保護領域。workflow を変える時は `.tmp/` に置いて Hiroya さんが `mv` する。
+- `TEAMS_WEBHOOK_URL` は「知っていれば誰でも投稿できる鍵」。repo(公開)には書かない。
