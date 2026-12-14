@@ -125,7 +125,15 @@ def build_card(repo: str, rel: dict, cfg: dict) -> dict:
 
 def main() -> int:
     cfg = yaml.safe_load(CONFIG.read_text())
-    webhook = os.environ.get("TEAMS_WEBHOOK_URL", "").strip()
+    webhook = os.environ.get("TEAMS_WEBHOOK_URL", "").strip().strip("'\"<>").strip()
+    if webhook and not webhook.startswith("https://"):
+        # secret はログでマスクされるので、中身ではなく形だけ出す
+        print(
+            f"[error] TEAMS_WEBHOOK_URL が https:// で始まっていません "
+            f"(長さ {len(webhook)} 文字 / 先頭文字コード {ord(webhook[0])})。secret を登録し直してください",
+            file=sys.stderr,
+        )
+        return 1
     test_mode = os.environ.get("TEST_MODE") == "1"
     seen: dict[str, list[int]] = json.loads(SEEN_FILE.read_text()) if SEEN_FILE.exists() else {}
     now = dt.datetime.now(dt.timezone.utc)
