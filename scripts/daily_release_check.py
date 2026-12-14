@@ -9,6 +9,7 @@ Adaptive Card として POST する。
   TEAMS_WEBHOOK_URL  Workflows の受信 URL。未設定なら送らずにカード JSON を表示 (dry run)
   GITHUB_TOKEN       API レート制限緩和用 (Actions では自動で渡す)
   SEEN_FILE          既読 ID の保存先 (default: .daily-cache/seen.json)
+  TEAMS_MENTIONS     メンション先 "upn|表示名,upn|表示名" (公開 repo に書かないよう secret で渡す)
   TEST_MODE          "1" なら既読に関係なく各 repo の最新リリースを1件送る。既読は更新しない
   RELEASES_FIXTURE   テスト用: API の代わりに読む JSON ファイル ({"owner/repo": [release, ...]})
 """
@@ -55,71 +56,166 @@ def fetch_releases(repo: str) -> list[dict]:
     return rel
 
 
-def clean_line(line: str) -> str:
-    s = line.strip()
-    if s.startswith("|"):  # markdown 表の行 -> "セル / セル"
-        s = " / ".join(c.strip() for c in s.strip("|").split("|") if c.strip())
-    s = s.lstrip("-*• ").strip().replace("**", "")
+def clean_text(s: str) -> str:
+    s = s.strip().lstrip("-*• ").strip()
+    s = s.replace("**", "").replace("`", "")
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)  # [text](url) -> text
     s = re.sub(r"\s+by @[\w.-]+(\[bot\])?", "", s)  # by @user
     s = re.sub(r"\s+in https://github\.com/[^/]+/[^/]+/pull/(\d+)", r" (#\1)", s)
     s = re.sub(r"https://github\.com/[^/]+/[^/]+/pull/(\d+)", r"#\1", s)
     s = re.sub(r"@([\w.-]+)", r"\1", s)  # Teams 上でメンションに見えないように
-    return s[:220] + ("…" if len(s) > 220 else "")
+    return s.strip()
+
+
+def _cut(s: str, n: int = 180, around: re.Pattern | None = None) -> str:
+    """n 文字に切る。around にマッチする語が切り捨て側にあるときは、その語の手前から切り出す"""
+    if len(s) <= n:
+        return s
+    m = around.search(s) if around else None
+    if m and m.end() > n - 10:
+        start = max(0, m.start() - 50)
+        piece = s[start : start + n - 2]
+        return ("…" if start else "") + piece.rstrip() + ("…" if start + n - 2 < len(s) else "")
+    return s[: n - 1].rstrip() + "…"
+
+
+_WORD = re.compile(r"[\w.+/-]")
+
+
+def _bold(s: str, pat: re.Pattern) -> str:
+    """マッチ箇所を単語境界まで広げて太字にする (quantiz -> **quantization**)"""
+    spans = []
+    for m in pat.finditer(s):
+        a, b = m.start(), m.end()
+        while a > 0 and _WORD.match(s[a - 1]):
+            a -= 1
+        while b < len(s) and _WORD.match(s[b]):
+            b += 1
+        while b > a and s[b - 1] in ".,":
+            b -= 1
+        if spans and a <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(b, spans[-1][1]))
+        else:
+            spans.append((a, b))
+    for a, b in reversed(spans):
+        s = s[:a] + "**" + s[a:b] + "**" + s[b:]
+    return s
 
 
 def extract(body: str, cfg: dict) -> tuple[list[str], int]:
+    """リリースノートを「節(;区切り)」単位に分け、量子化語彙を含む節だけを返す.
+
+    - `* **見出し**: 節A (#1); 節B (#2)` 形式は見出しを文脈として残し、節ごとに判定
+    - 見出し(## / ### / **太字**)自体が量子化語彙を含むときは、その配下の節を全部採用
+    - highlight にマッチした節は ★ 付きで先頭へ。マッチ語は太字
+    - 既に出した PR 番号だけで構成される節は重複として除外
+    """
     kw = re.compile("|".join(cfg.get("keywords", [])), re.I)
     hi = re.compile("|".join(cfg.get("highlight", [])), re.I) if cfg.get("highlight") else None
     ex = re.compile("|".join(cfg.get("exclude", [])), re.I) if cfg.get("exclude") else None
-    lines = [l for l in (body or "").splitlines() if l.strip() and not l.lstrip().startswith("#")]
-    stars, normal = [], []
-    for l in lines:
-        if ex and ex.search(l):
+    skip_sec = re.compile(cfg.get("skip_sections", r"$^"), re.I)
+    both = re.compile("|".join([*cfg.get("highlight", []), *cfg.get("keywords", [])]), re.I)
+
+    lines = (body or "").splitlines()
+    section, skipping = "", False
+    stars, normal, total = [], [], 0
+    for raw in lines:
+        st = raw.strip()
+        if not st:
             continue
-        if hi and hi.search(l):
-            stars.append("★ " + clean_line(l))
-        elif kw.search(l):
-            normal.append(clean_line(l))
-    seen, out = set(), []
-    for l in stars + normal:
-        if l not in seen:
-            seen.add(l)
-            out.append(l)
-    return out, len(lines)
+        m = re.match(r"^#{1,6}\s+(.*)", st)
+        if m:
+            section = m.group(1).strip()
+            skipping = bool(skip_sec.search(section))
+            continue
+        if skipping or re.fullmatch(r"[|\s:-]+", st):
+            continue
+        if st.startswith("|"):  # 表の行 -> "セル / セル"
+            st = " / ".join(c.strip() for c in st.strip("|").split("|") if c.strip())
+        total += 1
+        text = clean_text(st)
+        hm = re.match(r"^\*\*(.+?)\*\*:?\s*(.*)$", st.lstrip("-*• ").strip())
+        heading, rest = "", text
+        pm = re.match(r"^([A-Z][^:;()]{1,40}):\s+(.*)$", text)
+        if hm and len(hm.group(1)) <= 60:
+            heading = clean_text(hm.group(1)).rstrip(":")
+            rest = clean_text(hm.group(2)).lstrip(": ")
+        elif pm:  # 太字でない「見出し: 本文」
+            heading, rest = pm.group(1).strip(), pm.group(2)
+        sec_kw = re.compile(cfg.get("whole_section_keywords", "quantiz"), re.I)
+        whole = bool(sec_kw.search(heading) or sec_kw.search(section))
+        for clause in re.split(r";\s+", rest):
+            clause = clause.strip().rstrip(".")
+            if not clause or (ex and ex.search(clause)):
+                continue
+            star = bool(hi and hi.search(clause))
+            if not (star or whole or kw.search(clause)):
+                continue
+            clause = re.sub(r"^(and|or)\s+", "", clause)
+            item = _bold(_cut(clause, 180, hi if star else both), both)
+            if heading:
+                item = f"{_cut(heading, 40)}: {item}"
+            (stars if star else normal).append(("★ " if star else "") + item)
+
+    out, seen_text, seen_prs = [], set(), set()
+    for it in stars + normal:
+        prs = set(re.findall(r"#(\d{4,6})", it))
+        key = re.sub(r"\W+", "", it.lower())
+        if key in seen_text or (prs and prs <= seen_prs):
+            continue
+        seen_text.add(key)
+        seen_prs |= prs
+        out.append(it)
+    return out, total
 
 
-def build_card(repo: str, rel: dict, cfg: dict) -> dict:
+def parse_mentions(raw: str) -> list[dict]:
+    """'upn|表示名,upn|表示名' -> Teams mention entity のリスト"""
+    out = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        upn, _, name = part.partition("|")
+        name = name.strip() or upn.split("@")[0]
+        out.append({"type": "mention", "text": f"<at>{name}</at>", "mentioned": {"id": upn.strip(), "name": name}})
+    return out
+
+
+def build_card(repo: str, rel: dict, cfg: dict, mentions: list[dict] | None = None) -> dict:
     hits, total = extract(rel.get("body") or "", cfg)
-    max_lines = int(cfg.get("max_lines", 20))
+    max_lines = int(cfg.get("max_lines", 15))
     published = dt.datetime.fromisoformat(rel["published_at"].replace("Z", "+00:00")).astimezone(JST)
     tag = rel["tag_name"]
     title = f"{repo} {tag}" + ("  (pre-release)" if rel.get("prerelease") else "")
-    body = [
+    body = []
+    if mentions:
+        body.append({"type": "TextBlock", "text": " ".join(m["text"] for m in mentions), "wrap": True})
+    body += [
         {"type": "TextBlock", "text": f"🚀 {title}", "weight": "Bolder", "size": "Medium", "wrap": True},
         {"type": "TextBlock", "text": f"公開: {published:%Y-%m-%d %H:%M} JST", "isSubtle": True, "spacing": "None", "wrap": True},
     ]
     if hits:
         shown = hits[:max_lines]
-        more = f" (表示は先頭 {len(shown)} 行)" if len(hits) > len(shown) else ""
-        body.append({"type": "TextBlock", "text": f"量子化関連 {len(hits)} 行 / 本文 {total} 行{more}", "weight": "Bolder", "wrap": True})
+        n_star = sum(h.startswith("★") for h in hits)
+        more = f"、先頭 {len(shown)} 件を表示" if len(hits) > len(shown) else ""
+        body.append({"type": "TextBlock", "text": f"量子化関連 {len(hits)} 件 (★ focus {n_star} 件{more})", "weight": "Bolder", "wrap": True})
         body += [{"type": "TextBlock", "text": "・" + h, "wrap": True, "spacing": "None"} for h in shown]
     else:
         body.append({"type": "TextBlock", "text": f"量子化関連の記述なし (本文 {total} 行)", "wrap": True})
+    content = {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "msteams": {"width": "Full"},
+        "body": body,
+        "actions": [{"type": "Action.OpenUrl", "title": "リリースノートを開く", "url": rel["html_url"]}],
+    }
+    if mentions:
+        content["msteams"]["entities"] = mentions
     return {
         "type": "message",
-        "attachments": [{
-            "contentType": "application/vnd.microsoft.card.adaptive",
-            "contentUrl": None,
-            "content": {
-                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-                "type": "AdaptiveCard",
-                "version": "1.4",
-                "msteams": {"width": "Full"},
-                "body": body,
-                "actions": [{"type": "Action.OpenUrl", "title": "リリースノートを開く", "url": rel["html_url"]}],
-            },
-        }],
+        "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None, "content": content}],
     }
 
 
@@ -135,6 +231,7 @@ def main() -> int:
         )
         return 1
     test_mode = os.environ.get("TEST_MODE") == "1"
+    mentions = parse_mentions(os.environ.get("TEAMS_MENTIONS", ""))
     seen: dict[str, list[int]] = json.loads(SEEN_FILE.read_text()) if SEEN_FILE.exists() else {}
     now = dt.datetime.now(dt.timezone.utc)
     lookback = dt.timedelta(hours=float(cfg.get("lookback_hours", 36)))
@@ -165,7 +262,7 @@ def main() -> int:
 
         sent_ok = True
         for rel in targets:
-            card = build_card(repo, rel, cfg)
+            card = build_card(repo, rel, cfg, mentions)
             if not webhook:
                 print(json.dumps(card, ensure_ascii=False, indent=2))
                 continue

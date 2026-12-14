@@ -19,7 +19,7 @@ highlight:
   - PolarQuant
   - QJL
   - NVFP4
-  - Gemma
+  - Gemma[ -]?4\b
   - MoE.{0,20}quant
   - KV.?cache.{0,30}(quant|fp8|int8|fp4)
 
@@ -52,5 +52,14 @@ keywords:
 exclude:
   - quantum
 
-# 1リリースあたりの最大表示行数
-max_lines: 20
+# 1リリースあたりの最大表示件数
+max_lines: 15
+
+# 無視する節(見出し)。インストール手順・成果物一覧・コントリビュータ一覧など
+skip_sections: "Release Artifacts|Python Wheels|Docker Images|Other Artifacts|Install|Contributors"
+
+# 見出しがこれにマッチする節は、配下の行を全部「量子化関連」として採用する
+whole_section_keywords: "quantiz"
+
+# メンション先は公開 repo に書かず、Actions secret TEAMS_MENTIONS に
+#   "メールアドレス|表示名" (複数はカンマ区切り) で登録する

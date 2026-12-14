@@ -43,6 +43,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          TEAMS_MENTIONS: ${{ secrets.TEAMS_MENTIONS }}
           TEST_MODE: ${{ inputs.test && '1' || '' }}
         run: python scripts/daily_release_check.py
 
