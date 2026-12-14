@@ -10,6 +10,8 @@ Adaptive Card として POST する。
   GITHUB_TOKEN       API レート制限緩和用 (Actions では自動で渡す)
   SEEN_FILE          既読 ID の保存先 (default: .daily-cache/seen.json)
   TEAMS_MENTIONS     メンション先 "upn|表示名,upn|表示名" (公開 repo に書かないよう secret で渡す)
+  NOTIFY_ASSIGNEE    GitHub ユーザー名。設定時は新リリースごとに Issue を作ってアサイン(GitHub Mobile のプッシュ通知用)
+  GITHUB_REPOSITORY  Issue を作る repo (Actions では自動で入る)
   TEST_MODE          "1" なら既読に関係なく各 repo の最新リリースを1件送る。既読は更新しない
   RELEASES_FIXTURE   テスト用: API の代わりに読む JSON ファイル ({"owner/repo": [release, ...]})
 """
@@ -35,7 +37,7 @@ def http_json(url: str, data: dict | None = None, token: str | None = None):
     headers = {"User-Agent": "quant-watch-daily", "Accept": "application/vnd.github+json"}
     body = None
     if data is not None:
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "User-Agent": "quant-watch-daily"}
         body = json.dumps(data).encode()
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -219,6 +221,38 @@ def build_card(repo: str, rel: dict, cfg: dict, mentions: list[dict] | None = No
     }
 
 
+def build_issue(repo: str, rel: dict, cfg: dict) -> tuple[str, str]:
+    """GitHub Mobile の「アサイン」プッシュ通知用 Issue のタイトルと本文"""
+    hits, total = extract(rel.get("body") or "", cfg)
+    max_lines = int(cfg.get("max_lines", 15))
+    published = dt.datetime.fromisoformat(rel["published_at"].replace("Z", "+00:00")).astimezone(JST)
+    n_star = sum(h.startswith("★") for h in hits)
+    title = f"[release] {repo} {rel['tag_name']}" + (" (pre-release)" if rel.get("prerelease") else "")
+    if hits:
+        head = f"量子化関連 {len(hits)} 件 (★ focus {n_star} 件)"
+        lines = "\n".join(f"- {h}" for h in hits[:max_lines])
+        if len(hits) > max_lines:
+            lines += f"\n- …ほか {len(hits) - max_lines} 件"
+    else:
+        head, lines = f"量子化関連の記述なし (本文 {total} 行)", ""
+    body = (
+        f"公開: {published:%Y-%m-%d %H:%M} JST / [リリースノート]({rel['html_url']})\n\n"
+        f"**{head}**\n\n{lines}\n\n"
+        "<sub>daily-release-notify が自動作成。読んだら close してください。</sub>"
+    )
+    return title, body
+
+
+def create_issue(title: str, body: str, assignee: str) -> int:
+    repo = os.environ["GITHUB_REPOSITORY"]
+    status, _ = http_json(
+        f"https://api.github.com/repos/{repo}/issues",
+        data={"title": title, "body": body, "assignees": [assignee]},
+        token=os.environ.get("GITHUB_TOKEN"),
+    )
+    return status
+
+
 def main() -> int:
     cfg = yaml.safe_load(CONFIG.read_text())
     webhook = os.environ.get("TEAMS_WEBHOOK_URL", "").strip().strip("'\"<>").strip()
@@ -232,6 +266,7 @@ def main() -> int:
         return 1
     test_mode = os.environ.get("TEST_MODE") == "1"
     mentions = parse_mentions(os.environ.get("TEAMS_MENTIONS", ""))
+    assignee = os.environ.get("NOTIFY_ASSIGNEE", "").strip()  # 空なら Issue は作らない
     seen: dict[str, list[int]] = json.loads(SEEN_FILE.read_text()) if SEEN_FILE.exists() else {}
     now = dt.datetime.now(dt.timezone.utc)
     lookback = dt.timedelta(hours=float(cfg.get("lookback_hours", 36)))
@@ -262,6 +297,15 @@ def main() -> int:
 
         sent_ok = True
         for rel in targets:
+            if assignee:
+                try:
+                    title, ibody = build_issue(repo, rel, cfg)
+                    status = create_issue(title, ibody, assignee)
+                    print(f"[info] issue created for {repo} {rel['tag_name']} (assignee {assignee}) -> HTTP {status}")
+                except Exception as e:  # noqa: BLE001
+                    # Teams 側の重複投稿を避けるため、Issue 失敗では既読を止めない
+                    print(f"[error] {repo} {rel['tag_name']}: Issue 作成失敗: {e}", file=sys.stderr)
+                    failures += 1
             card = build_card(repo, rel, cfg, mentions)
             if not webhook:
                 print(json.dumps(card, ensure_ascii=False, indent=2))

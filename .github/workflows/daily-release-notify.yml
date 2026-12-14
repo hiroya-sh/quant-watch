@@ -1,5 +1,6 @@
 # 日次リリース通知: state/daily-watch.yml の repo を毎朝チェックし、新リリースを Teams に投稿
 # 必要な secret: TEAMS_WEBHOOK_URL (Teams Workflows「webhook アラートをチャットに送る」の受信 URL)
+# 新リリースごとに repo owner をアサインした Issue も作る → GitHub Mobile の「アサイン」プッシュ通知が届く
 name: daily-release-notify
 
 on:
@@ -14,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  issues: write      # 新リリースごとに Issue を作ってアサイン(GitHub Mobile のプッシュ通知用)
 
 concurrency:
   group: daily-release-notify
@@ -44,6 +46,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
           TEAMS_MENTIONS: ${{ secrets.TEAMS_MENTIONS }}
+          NOTIFY_ASSIGNEE: ${{ github.repository_owner }}
           TEST_MODE: ${{ inputs.test && '1' || '' }}
         run: python scripts/daily_release_check.py
 
