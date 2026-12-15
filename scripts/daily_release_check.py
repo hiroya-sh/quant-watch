@@ -18,6 +18,7 @@ Adaptive Card として POST する。
 """
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import json
 import os
@@ -245,6 +246,11 @@ def build_issue(repo: str, rel: dict, cfg: dict) -> tuple[str, str]:
         f"**{head}**\n\n{lines}\n\n"
         "<sub>daily-release-notify が自動作成。次のリリースが出ると自動で close されます。</sub>"
     )
+    # Power Automate (GitHub コネクタ → Teams「カードを投稿」) 用に Adaptive Card を埋め込む。
+    # HTML コメントなので GitHub 上では見えない。本文に "--" が含まれても壊れないよう base64 にする
+    card = build_card(repo, rel, cfg)["attachments"][0]["content"]
+    b64 = base64.b64encode(json.dumps(card, ensure_ascii=False).encode()).decode()
+    body += f"\n\n<!-- teams-card:{b64} -->"
     return title, body
 
 
