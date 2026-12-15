@@ -281,6 +281,19 @@ def close_older_issues(watched_repo: str, keep_number: int) -> list[int]:
     return closed
 
 
+def err_detail(e: Exception) -> str:
+    """HTTPError なら応答本文(先頭 500 文字)も付ける。Power Automate はここに理由コードを返す"""
+    msg = str(e)
+    if hasattr(e, "read"):
+        try:
+            body = e.read().decode("utf-8", "replace").strip()
+            if body:
+                msg += " | " + body[:500]
+        except Exception:  # noqa: BLE001
+            pass
+    return msg
+
+
 def main() -> int:
     cfg = yaml.safe_load(CONFIG.read_text())
     webhook = os.environ.get("TEAMS_WEBHOOK_URL", "").strip().strip("'\"<>").strip()
@@ -304,7 +317,7 @@ def main() -> int:
         try:
             rels = [r for r in fetch_releases(repo) if not r.get("draft") and r.get("published_at")]
         except Exception as e:  # noqa: BLE001
-            print(f"[error] {repo}: release 取得失敗: {e}", file=sys.stderr)
+            print(f"[error] {repo}: release 取得失敗: {err_detail(e)}", file=sys.stderr)
             failures += 1
             continue
         if not cfg.get("include_prereleases", True):
@@ -336,7 +349,7 @@ def main() -> int:
                             print(f"[info] closed older issues for {repo}: {closed}")
                 except Exception as e:  # noqa: BLE001
                     # Teams 側の重複投稿を避けるため、Issue 失敗では既読を止めない
-                    print(f"[error] {repo} {rel['tag_name']}: Issue 作成失敗: {e}", file=sys.stderr)
+                    print(f"[error] {repo} {rel['tag_name']}: Issue 作成失敗: {err_detail(e)}", file=sys.stderr)
                     failures += 1
             card = build_card(repo, rel, cfg, mentions)
             if not webhook:
@@ -346,7 +359,7 @@ def main() -> int:
                 status, _ = http_json(webhook, data=card)
                 print(f"[info] posted {repo} {rel['tag_name']} -> HTTP {status}")
             except Exception as e:  # noqa: BLE001
-                print(f"[error] {repo} {rel['tag_name']}: Teams 投稿失敗: {e}", file=sys.stderr)
+                print(f"[error] {repo} {rel['tag_name']}: Teams 投稿失敗: {err_detail(e)}", file=sys.stderr)
                 failures += 1
                 sent_ok = False
         if not test_mode and sent_ok:
